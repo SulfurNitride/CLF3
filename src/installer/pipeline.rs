@@ -37,7 +37,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -844,6 +844,59 @@ fn prepare_archive(
     })
 }
 
+/// Caps how many SevenZ-format archives are extracted concurrently, enforcing
+/// `--sevenzip-workers`. Mirrors the BSA concurrency gate used by both processing
+/// loops (limit + Mutex/Condvar counter). Extraction threads claim a slot via
+/// [`SevenZGate::acquire`] and release it automatically when the returned guard drops.
+pub(crate) struct SevenZGate {
+    limit: usize,
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl SevenZGate {
+    #[allow(dead_code)] // constructed by the processing loops once wired in
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Blocks until a slot is free, then claims it. The returned guard releases the
+    /// slot when dropped (RAII — safe across every return path of extraction).
+    pub(crate) fn acquire(&self) -> SevenZGuard<'_> {
+        {
+            let mut count = self.active.lock().expect("7z gate lock");
+            while *count >= self.limit {
+                count = self.cvar.wait(count).expect("7z gate cvar");
+            }
+            *count += 1;
+        }
+        SevenZGuard { gate: self }
+    }
+
+    /// Number of slots currently claimed (test helper for verifying gating behavior).
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        *self.active.lock().expect("7z gate lock")
+    }
+}
+
+/// RAII slot holder returned by [`SevenZGate::acquire`]; decrements the counter on drop.
+pub(crate) struct SevenZGuard<'a> {
+    gate: &'a SevenZGate,
+}
+
+impl Drop for SevenZGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.gate.active.lock().expect("7z gate lock");
+        *count -= 1;
+        self.gate.cvar.notify_one();
+    }
+}
+
 /// Extract and finalize a prepared archive. No DB access needed — safe for rayon.
 /// DDS textures are processed inline (no channel/spill).
 #[allow(clippy::too_many_arguments)]
@@ -868,6 +921,9 @@ fn extract_prepared_archive(
     // When Some, spill DDS data to channel instead of processing inline.
     // Used by phased path to defer all DDS to a dedicated phase.
     dds_spill_tx: Option<&std::sync::mpsc::SyncSender<super::streaming::DdsJob>>,
+    // Caps concurrent SevenZ-format extractions (--sevenzip-workers). None = no cap;
+    // sequential paths (retries) and non-SevenZ formats never block on it.
+    sevenz_gate: Option<&SevenZGate>,
 ) -> usize {
     const MAX_LOGGED_FAILURES: usize = 100;
     let extract_start = std::time::Instant::now();
@@ -894,6 +950,15 @@ fn extract_prepared_archive(
 
     let archive_type =
         detect_archive_type(&prepared.archive_path).unwrap_or(NestedArchiveType::Unknown);
+
+    // Respect --sevenzip-workers: cap concurrent SevenZ extractions. The guard is held
+    // for the rest of this function and released on every return path via RAII (Drop).
+    // Non-SevenZ formats never claim a slot, so ZIP/RAR/BSA throughput is unaffected.
+    let _sevenz_guard = if matches!(archive_type, NestedArchiveType::SevenZ) {
+        sevenz_gate.map(|g| g.acquire())
+    } else {
+        None
+    };
 
     if matches!(
         archive_type,
@@ -1254,6 +1319,8 @@ fn retry_failed_archives(
                 0,
                 metrics,
                 None,
+                // Sequential retries never overlap, so the 7z cap is unnecessary here.
+                None,
             );
 
             if retry_failures > 0 {
@@ -1438,6 +1505,9 @@ pub(crate) fn run_processing_loop(
     // oversubscribes the CPU and multiplies their per-worker memory buffers.
     let max_concurrent_bsa = config.max_parallel_bsa_archives.unwrap_or(1).max(1);
 
+    // Respect --sevenzip-workers: cap concurrent SevenZ extractions.
+    let sevenz_gate = SevenZGate::new(config.max_parallel_7z_archives.unwrap_or(1).max(1));
+
     let active_count = std::sync::Mutex::new(0usize);
     let active_cvar = std::sync::Condvar::new();
     let active_bsa_count = std::sync::Mutex::new(0usize);
@@ -1474,6 +1544,7 @@ pub(crate) fn run_processing_loop(
         let active_cvar = &active_cvar;
         let active_bsa_count = &active_bsa_count;
         let active_bsa_cvar = &active_bsa_cvar;
+        let sevenz_gate = &sevenz_gate;
         let extract_status = &extract_status;
         let extract_counter = &extract_counter;
         let dds_status = &dds_status;
@@ -1632,6 +1703,7 @@ pub(crate) fn run_processing_loop(
                                 texture_count,
                                 &metrics,
                                 None, // overlapped path: process DDS inline
+                                Some(sevenz_gate),
                             );
 
                             if archive_failures > 0 {
@@ -1844,6 +1916,10 @@ pub(crate) fn run_processing_loop_phased(
             .unwrap_or(4)
     });
 
+    // Respect --sevenzip-workers: cap concurrent SevenZ extractions.
+    // One shared instance; phases run sequentially so no cross-phase contention.
+    let sevenz_gate = SevenZGate::new(config.max_parallel_7z_archives.unwrap_or(1).max(1));
+
     // === Drain all archive events from channel ===
     // Must happen before whole-file processing so that GameFileSource archives
     // (copied from game dir by the download thread) have their paths registered.
@@ -2034,6 +2110,7 @@ pub(crate) fn run_processing_loop_phased(
                             texture_count,
                             &extraction_metrics,
                             Some(&dds_tx), // spill DDS to channel
+                            Some(&sevenz_gate),
                         );
                         if archive_failures > 0 {
                             failed_archives
@@ -2240,6 +2317,7 @@ pub(crate) fn run_processing_loop_phased(
                             texture_count,
                             &extraction_metrics,
                             None, // simple archives have no DDS
+                            Some(&sevenz_gate),
                         );
                         if archive_failures > 0 {
                             failed_archives
@@ -2334,5 +2412,22 @@ mod tests {
             extract_bsa_temp_id("TEMP_BSA_FILES\\not-a-uuid\\file.nif"),
             None
         );
+    }
+
+    #[test]
+    fn test_sevenz_gate_caps_active_extractions() {
+        let gate = SevenZGate::new(2);
+        assert_eq!(gate.active(), 0);
+
+        // Two slots can be claimed without blocking.
+        let g1 = gate.acquire();
+        let _g2 = gate.acquire(); // held until end of test
+        assert_eq!(gate.active(), 2);
+
+        // Dropping a guard frees its slot for the next acquirer.
+        drop(g1);
+        assert_eq!(gate.active(), 1);
+        let _g3 = gate.acquire();
+        assert_eq!(gate.active(), 2);
     }
 }
