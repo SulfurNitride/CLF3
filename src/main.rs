@@ -157,7 +157,7 @@ enum Commands {
         #[arg(long)]
         bsa_workers: Option<usize>,
 
-        /// Maximum number of 7z archives processed concurrently (default: 1)
+        /// Maximum number of 7z archives processed concurrently (defaults to CPU thread count)
         #[arg(long)]
         sevenzip_workers: Option<usize>,
 
